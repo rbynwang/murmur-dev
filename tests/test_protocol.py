@@ -6,7 +6,8 @@ import re
 
 import pytest
 
-from murmur.protocol import envelope, ids, signing
+from murmur.agents.community.conductor_waits import TAIL
+from murmur.protocol import envelope, ids, signing, wire
 
 NOW = 1_000_000.0                           # a fixed wall clock: 1970-01-12T13:46:40Z
 
@@ -126,3 +127,34 @@ def test_a_batch_of_readings_is_named_by_its_slots_in_any_order():
     assert ids.readings([r("c", 1), r("c", 2)]) == ids.readings([r("c", 2), r("c", 1)]) == ids.readings([r("c", "2"), r("c", "1")])
     assert ids.readings([r("c", 1)]) != ids.readings([r("c", 2)])
     assert ids.readings([r("c", 1)]) != ids.readings([r("d", 1)])
+
+
+def test_a_wire_log_over_its_size_is_cut_down_to_its_end_at_a_lines_start_when_it_is_opened_and_as_it_is_written(tmp_path, monkeypatch):
+    path, tmp = tmp_path / "town_wire.jsonl", tmp_path / "town_wire.jsonl.tmp"
+    assert (wire.MAX_WIRE_BYTES, wire.KEEP_WIRE_BYTES, wire.CHECK_EVERY) == (16_000_000, 2_000_000, 200) and wire.KEEP_WIRE_BYTES > 40 * TAIL
+    for name, value in (("_path", None), ("_writes", 0), ("MAX_WIRE_BYTES", 20_000), ("KEEP_WIRE_BYTES", 5_000)):
+        monkeypatch.setattr(wire, name, value)                      # a small log for the test; the log it opens is closed again after it
+
+    def send(i: int) -> None:
+        wire.note("send", "community", "home-01", "request", {"context": {"messageId": f"m-{i}"}, "signer": "ab" * 32, "sig": "cd" * 64, "message": {"i": i, "pad": "x" * 60}})
+
+    wire.open_log(str(path))                                        # no file yet: nothing to cut
+    for i in range(199):
+        send(i)
+    assert len(path.read_bytes()) > 20_000 and len(path.read_text().splitlines()) == 199      # over its size, and not looked at yet
+    send(199)                                                       # the 200th line written: the log is looked at, and cut down
+    kept = [json.loads(x) for x in path.read_text().splitlines()]
+    assert 10 < len(kept) < 199 and len(path.read_bytes()) <= 5_000 and not tmp.exists()
+    assert [r["mid"] for r in kept] == [f"m-{i}" for i in range(200 - len(kept), 200)] and kept[-1]["message"] == {"i": 199, "pad": "x" * 60}
+    send(200)
+    assert [json.loads(x)["mid"] for x in path.read_text().splitlines()] == [r["mid"] for r in kept] + ["m-200"]      # under its size: only written to
+
+    under = path.read_bytes()
+    wire.open_log(str(path))
+    assert path.read_bytes() == under                               # opened under its size: left alone
+    path.write_bytes(under * 5)                                     # a long log from an earlier start
+    last = under.splitlines()[-1]
+    wire.open_log(str(path))
+    cut = path.read_bytes()
+    assert len(cut) <= 5_000 and cut.endswith(last + b"\n") and (under * 5).endswith(cut) and not tmp.exists()
+    assert all(json.loads(x)["dir"] == "send" for x in cut.splitlines())                       # every line that stays is a whole line

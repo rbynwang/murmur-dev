@@ -254,3 +254,43 @@ def test_the_door_asks_of_a_caller_what_the_receipts_door_asks_which_is_nothing_
     assert [door.post("/demo/clock", json=clock, headers=h).status_code for h in callers] == [401, 401, 401]
     assert [door.get(p).json() for p in reads] == plain
     assert [door.request(m, p).status_code for m in ("POST", "PUT", "DELETE") for p in reads[1:]] == [405] * 6       # a read door only
+
+
+# ---------------------------------------------------------------------------------------------------------------- a log longer than memory holds
+def test_a_log_longer_than_memory_holds_is_read_on_by_place_and_next_only_goes_forward_also_after_its_file_is_cut_down(hosts):
+    f, door = hosts()
+    log = f.logs["home-01"]
+    for i in range(620):                                           # 120 more rows than memory holds, of a kind no restart reads back
+        log.add("tool", ts=TS, i=i)
+    assert len(log.rows) == record.MAX_ROWS == 500 and door.get("/agents/record").json() == {"rows": {"home-01": 620, "home-02": 0}}
+    first = read(door)                                             # from the start: the oldest row memory holds, and on
+    assert [r["n"] for r in first["rows"]] == list(range(121, 321)) and first["next"] == 320 and first["rows"] == [shown(r) for r in log.rows[:200]]
+    assert read(door, after=50, limit=3) == {"node": "home-01", "rows": first["rows"][:3], "next": 123}       # a place among the rows that left
+    seen, at = [], 100
+    while (got := read(door, after=at))["rows"]:                   # a reader that fell behind: it skips what is gone, with no repeat after that
+        assert got["next"] > at
+        seen += [r["n"] for r in got["rows"]]
+        at = got["next"]
+    assert seen == list(range(121, 621)) and at == 620 and read(door, after=at) == {"node": "home-01", "rows": [], "next": 620}
+    assert read(door, after=618)["rows"] == [shown(r) for r in log.rows[-2:]] and read(door, after=10 ** 6)["next"] == 620
+    for i in range(3):
+        log.add("tool", ts=TS, i=620 + i)
+    assert [r["n"] for r in read(door, after=at)["rows"]] == [621, 622, 623]
+    assert log.compact_if_needed(max_bytes=0) is True              # the file cut down to its latest 100 rows, and the host started again
+    f, door = hosts()
+    assert f.logs["home-01"].total == 623 and door.get("/agents/record").json()["rows"]["home-01"] == 623
+    assert [r["n"] for r in read(door)["rows"]] == list(range(524, 624)) and read(door, after=at)["rows"] == [shown(r) for r in log.rows[-3:]]
+    assert read(door, after=623) == {"node": "home-01", "rows": [], "next": 623}                             # the reader's place still stands
+    assert host_reads.page("n", [{"kind": "tool", "hash": ""}] * 3, 1, 5) == {"node": "n", "next": 3, "rows": [{"kind": "tool", "hash": "", "n": 2}, {"kind": "tool", "hash": "", "n": 3}]}
+
+
+def test_a_host_started_again_in_a_long_run_still_holds_the_alarm_stop_whose_row_has_left_the_latest_rows(hosts):
+    f, door = hosts()
+    log = f.logs["home-01"]
+    assert f.agents["home-01"].ctx.stopped is None
+    log.add("alarm", why="smoke detector")
+    for i in range(620):
+        log.add("tool", ts=TS, i=i)
+    assert not any(r["kind"] == "alarm" for r in log.rows) and [r["n"] for r in log.restart_rows()][:2] == [1, 122]
+    f, door = hosts()                                              # the host starts again: nothing is sent until a person clears the alarm
+    assert f.agents["home-01"].ctx.stopped == "smoke detector" and f.agents["home-02"].ctx.stopped is None

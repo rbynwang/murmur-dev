@@ -61,7 +61,7 @@ class ContextServer(ContextSim):
         stop, wishes = None, []
         self.notes_read: set[str] = set()         # the notes on file this node has read: a date in one means what it meant the first time
         self.noted: str | None = None             # the last door note it read, so a restart doesn't read it twice
-        for r in list(self.log.rows):
+        for r in self.log.restart_rows():
             k = r["kind"]
             if k == "new_run":
                 self.request, stop, wishes = None, None, []

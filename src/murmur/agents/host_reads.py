@@ -1,6 +1,6 @@
 """A node host's record door: each thinking node's own decision log (node/record.py), read from a place on.
 
-  GET /agents/record                             {"rows": {node: how many rows its log holds}}, the place each log has reached
+  GET /agents/record                             {"rows": {node: how many rows its log has had}}, the place each log has reached
   GET /agents/{name}/record?after=N&limit=200    {"node", "rows", "next"}: the rows after row N, oldest first, 200 at most; `next` is the N to ask with next
 
 A row is the log's own, numbered `n` by its place in the log from 1, as record.Log.add numbered it. Three things are changed on the way out, so that an
@@ -10,10 +10,14 @@ answer stays small and no hash, key or signature leaves whole:
   - a `model` row's `tools`, each one's whole definition in the log, are their names
   - a row that is still over 16,000 characters, as the log writes it, keeps `n`, `kind`, `node`, `ts` and `step` (those it has) and says `cut: true`
 
+A log holds its latest rows in memory, not every row it ever had (record.MAX_ROWS). A place before the oldest of them is answered from the
+oldest on, each row still numbered by its place, so a reader that fell behind skips what is gone, and its `next` still only goes forward.
+
 They are GET doors of the host's own app, so they ask of a caller what its other read doors ask (protocol/doors.py): nothing.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Any
 
@@ -55,11 +59,13 @@ def served(row: dict[str, Any], n: int) -> dict[str, Any]:
     return row
 
 
-def page(node: str, rows: list[dict[str, Any]], after: int, limit: int = LIMIT) -> dict[str, Any]:
-    """The rows of a log after place `after`, `limit` at most. An `after` beyond the log's end reads from its end: `next` then says where the log is."""
-    start = min(after, len(rows))
-    got = [served(r, start + 1 + i) for i, r in enumerate(rows[start:start + limit])]
-    return {"node": node, "rows": got, "next": start + len(got)}
+def page(node: str, rows: list[dict[str, Any]], after: int, limit: int = LIMIT, places: list[int] | None = None) -> dict[str, Any]:
+    """The rows of a log after place `after`, `limit` at most. An `after` beyond the log's end reads from its end: `next` then says where the log is.
+    places: the place of each row, rising, where the rows are the latest of a longer log (record.Log.window); without it they are a whole log, from place 1."""
+    places = list(range(1, len(rows) + 1)) if places is None else places
+    start = bisect.bisect_right(places, after)
+    got = [served(r, n) for n, r in zip(places[start:start + limit], rows[start:start + limit])]
+    return {"node": node, "rows": got, "next": got[-1]["n"] if got else min(after, places[-1] if places else 0)}
 
 
 def mount(app: Any, f: Any) -> None:
@@ -68,8 +74,8 @@ def mount(app: Any, f: Any) -> None:
 
     @app.get("/agents/record")
     def records():
-        """How many rows each node's log holds now: the place to read from when nothing old is wanted."""
-        return {"rows": {name: len(log.rows) for name, log in f.logs.items()}}
+        """How many rows each node's log has had: the place to read from when nothing old is wanted."""
+        return {"rows": {name: log.total for name, log in f.logs.items()}}
 
     @app.get("/agents/{name}/record")
     def node_record(name: str, after: int = Query(0, ge=0), limit: int = Query(LIMIT, ge=1, le=LIMIT)):
@@ -77,4 +83,5 @@ def mount(app: Any, f: Any) -> None:
         log = f.logs.get(name)
         if log is None:
             raise HTTPException(404, "this node keeps no record here")
-        return page(name, log.rows, after, limit)
+        places, rows = log.window()
+        return page(name, rows, after, limit, places)
